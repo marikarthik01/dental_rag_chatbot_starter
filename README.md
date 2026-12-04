@@ -5,13 +5,11 @@
 - Gradio browser chat UI
 - ChromaDB persistent local vector database
 - Editable clinic knowledge in `data/clinic_knowledge.md`
-- Hugging Face Inference Providers for answer generation
 
 ## Requirements
 - Windows 10/11
 - Python 3.11 or 3.12 recommended
-- Internet access for package installation, embedding-model download on first run, and Hugging Face inference
-- Hugging Face token with inference permissions
+
 
 ## Setup on Windows PowerShell
 

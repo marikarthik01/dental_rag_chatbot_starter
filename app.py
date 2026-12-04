@@ -1,11 +1,14 @@
 
 import os
 import re
+import redis
+import hashlib
 from datetime import date, datetime, timedelta
-
+from langfuse import get_client
 import chromadb
 import gradio as gr
 from dotenv import load_dotenv
+import time
 from google import genai
 
 from appointment_store import (
@@ -63,29 +66,105 @@ collection = chroma_client.get_collection(
 # Initialize Gemini.
 llm = genai.Client(api_key=GOOGLE_API_KEY) if GOOGLE_API_KEY else None
 
+# Initialize Langfuse observability.
+LANGFUSE_ENABLED = bool(
+    os.getenv("LANGFUSE_PUBLIC_KEY")
+    and os.getenv("LANGFUSE_SECRET_KEY")
+)
+
+langfuse = get_client() if LANGFUSE_ENABLED else None
+
+# Initialize Redis cache.
+REDIS_ENABLED = os.getenv("REDIS_ENABLED", "true").lower() == "true"
+REDIS_CACHE_TTL = int(os.getenv("REDIS_CACHE_TTL", "300"))
+
+redis_client = None
+
+if REDIS_ENABLED:
+    try:
+        redis_client = redis.Redis(
+            host=os.getenv("REDIS_HOST", "127.0.0.1"),
+            port=int(os.getenv("REDIS_PORT", "6379")),
+            db=0,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+
+        redis_client.ping()
+        print("Redis cache connected successfully.")
+
+    except redis.RedisError as error:
+        print(f"Redis unavailable: {type(error).__name__}")
+        redis_client = None
 
 # ============================================================
 # 2. RAG: RETRIEVE KNOWLEDGE FROM CHROMADB
 # ============================================================
 
+
 def retrieve_context(question):
-    """Retrieve relevant clinic documents from ChromaDB."""
+    """Retrieve clinic documents and measure retrieval performance."""
 
-    results = collection.query(
-        query_texts=[question],
-        n_results=TOP_K,
-    )
+    start_time = time.perf_counter()
 
-    documents = results.get("documents", [[]])
+    try:
+        if langfuse is not None:
+            with langfuse.start_as_current_observation(
+                as_type="span",
+                name="chromadb-retrieval",
+            ) as span:
+                results = collection.query(
+                    query_texts=[question],
+                    n_results=TOP_K,
+                )
 
-    if not documents or not documents[0]:
-        return ""
+                documents = results.get("documents", [[]])
+                context = (
+                    "\n\n".join(documents[0])
+                    if documents and documents[0]
+                    else ""
+                )
 
-    return "\n\n".join(documents[0])
+                span.update(
+                    metadata={
+                        "latency_ms": round(
+                            (time.perf_counter() - start_time) * 1000,
+                            2,
+                        ),
+                        "top_k": TOP_K,
+                        "chunks_retrieved": len(documents[0]) if documents else 0,
+                        "context_found": bool(context.strip()),
+                    }
+                )
+
+                return context
+
+        # Continue working even when Langfuse is not configured.
+        results = collection.query(
+            query_texts=[question],
+            n_results=TOP_K,
+        )
+
+        documents = results.get("documents", [[]])
+
+        return (
+            "\n\n".join(documents[0])
+            if documents and documents[0]
+            else ""
+        )
+
+    except Exception as error:
+        print(f"Retrieval error: {type(error).__name__}")
+
+        raise
+
+
+
 
 
 def generate_rag_answer(question):
-    """Generate an answer grounded in retrieved clinic information."""
+    """Generate a grounded answer with safe Redis FAQ caching."""
 
     if llm is None:
         return (
@@ -93,10 +172,66 @@ def generate_rag_answer(question):
             "GOOGLE_API_KEY is set in your .env file."
         )
 
-    try:
-        context = retrieve_context(question)
+    # Cache only conservative, general FAQ questions.
+    normalized_question = re.sub(r"[^\w\s]", "", question.lower())
+    normalized_question = " ".join(normalized_question.split())
 
-        if not context.strip():
+    sensitive_or_dynamic_terms = (
+        "appointment", "booking", "book", "cancel", "reschedule",
+        "patient", "my", "me", "i", "symptom", "pain", "bleeding",
+        "medication", "diagnosis", "toothache", "swollen", "emergency",
+        "fever", "prescription", "medical"
+    )
+
+    contains_sensitive_term = bool(
+        re.search(
+            r"\b(" + "|".join(
+                re.escape(term) for term in sensitive_or_dynamic_terms
+            ) + r")\b",
+            normalized_question,
+        )
+    )
+
+    # Avoid caching questions containing numbers or contact details.
+    cacheable = (
+        bool(normalized_question)
+        and len(normalized_question) <= 200
+        and not contains_sensitive_term
+        and not re.search(r"\d|@|https?://", normalized_question)
+    )
+
+    cache_key = None
+
+    if cacheable and redis_client is not None:
+        # Hash the question so the original text is not stored in the key.
+        cache_material = (
+            f"prompt-v1|{GEMINI_MODEL}|clinic-kb-v1|"
+            f"{normalized_question}"
+        )
+        question_hash = hashlib.sha256(
+            cache_material.encode("utf-8")
+        ).hexdigest()
+        cache_key = f"dovizo:faq:{question_hash}"
+        
+
+        try:
+            cached_answer = redis_client.get(cache_key)
+
+            if cached_answer:
+                print("Redis cache HIT")
+                return cached_answer
+
+            print("Redis cache MISS")
+
+        except redis.RedisError as error:
+            print(f"Redis read error: {type(error).__name__}")
+
+    try:
+        # Retrieve clinic knowledge.
+        context = retrieve_context(question)
+        context_found = bool(context.strip())
+
+        if not context_found:
             context = "No relevant clinic information was retrieved."
 
         prompt = f"""
@@ -112,6 +247,9 @@ Write a helpful answer based on the clinic knowledge above.
 If the requested information is missing, explain that it is unavailable.
 """
 
+        # Generate the answer and measure Gemini latency.
+        start_time = time.perf_counter()
+
         response = llm.models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt,
@@ -121,23 +259,69 @@ If the requested information is missing, explain that it is unavailable.
             },
         )
 
+        generation_latency_ms = round(
+            (time.perf_counter() - start_time) * 1000,
+            2,
+        )
+
+        # Record safe performance metadata in Langfuse.
+        if langfuse is not None:
+            try:
+                with langfuse.start_as_current_observation(
+                    as_type="span",
+                    name="gemini-generation",
+                ) as span:
+                    span.update(
+                        metadata={
+                            "model": GEMINI_MODEL,
+                            "generation_latency_ms": generation_latency_ms,
+                            "status": "success",
+                        }
+                    )
+            except Exception as observability_error:
+                print(
+                    "Langfuse generation logging error: "
+                    f"{type(observability_error).__name__}"
+                )
+
         answer = response.text
 
-        if not answer:
+        if not answer or not answer.strip():
             return (
                 "I'm sorry, I couldn't generate a response just now. "
                 "Please try again."
             )
 
-        return answer.strip()
+        answer = answer.strip()
+
+        # Cache only successful answers grounded in retrieved knowledge.
+        if (
+            cacheable
+            and cache_key is not None
+            and redis_client is not None
+            and context_found
+        ):
+            try:
+                redis_client.setex(
+                    cache_key,
+                    REDIS_CACHE_TTL,
+                    answer,
+                )
+                print("Redis cache STORE")
+            except redis.RedisError as error:
+                print(f"Redis write error: {type(error).__name__}")
+
+        return answer
 
     except Exception as error:
-        print(f"RAG/Gemini error: {error}")
+        # Avoid printing raw exception messages that might contain data.
+        print(f"RAG/Gemini error: {type(error).__name__}")
 
         return (
             "I'm sorry, I'm having trouble answering right now. "
             "Please try again in a moment."
         )
+
 
 
 # ============================================================
@@ -935,8 +1119,6 @@ demo = gr.ChatInterface(
 
 if __name__ == "__main__":
     demo.launch(
-        server_name="0.0.0.0",
-        server_port=7860,
         css=CUSTOM_CSS,
         theme=gr.themes.Soft(
             primary_hue="teal",
